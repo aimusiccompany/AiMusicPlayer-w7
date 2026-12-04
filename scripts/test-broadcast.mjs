@@ -9,7 +9,8 @@
  */
 import { VirtualPlayerState } from '../node_modules/@ai-music-corp/virtual-player/dist/virtual-player-state.js';
 import { VirtualPlayer } from '../node_modules/@ai-music-corp/virtual-player/dist/virtual-player.js';
-import { snapshotToPlayerState } from '../src/vp-init.js';
+import { PlaylistFetcher } from '../node_modules/@ai-music-corp/virtual-player/dist/fetchers/playlist-fetcher.js';
+import { snapshotToPlayerState, createScheduleCache, createRolloverRecord } from '../src/vp-init.js';
 
 let gecti = 0;
 let kaldi = 0;
@@ -183,5 +184,103 @@ console.log('\n7) Tam saatli özel anons');
     st.system.snapshot().activeRecord?.startTime === startTime + 10000);
 }
 
-console.log('\n' + gecti + ' gecti, ' + kaldi + ' kaldi');
-process.exit(kaldi === 0 ? 0 : 1);
+console.log('\n8) Normal reklam, program değişikliği ve gece devri');
+{
+  const startTime = hms(14, 0);
+  const st = new VirtualPlayerState({ system: { userId: 'normal-ad', currentTime: startTime - 1, mode: 'streaming' } });
+  st.controllers.ad.state.unsafeDirectModify({ schedules: [{
+    id: 'ad-slot', name: 'Normal', method: 'exact', startTime, endTime: startTime + 5000,
+    ad: { id: 'ad', name: 'Normal', audios: [{ name: 'Test', url: 'https://x/ad.mp3', duration: 5000 }] }
+  }] });
+  new VirtualPlayer({ state: st }).fastForwardTo(startTime);
+  kontrol('Normal reklam zaman aralığına tam sığdığında çalınır',
+    st.system.snapshot().activeRecord?.type === 'ad');
+
+  let refresh;
+  globalThis.requestIdleCallback = (callback) => { refresh = callback; };
+  let result = [sarkiA];
+  let updates = 0;
+  const cache = createScheduleCache(() => result, () => { updates++; });
+  cache.read();
+  refresh();
+  result = [{ ...sarkiA, startTime }];
+  cache.invalidate();
+  kontrol('Değişiklik sonrası eski çizelge güncel sayılmaz', !cache.read().current);
+  refresh();
+  kontrol('Aynı sayıda kayıtla yeni saat uygulanır', cache.read().value[0].startTime === startTime);
+  result = [];
+  cache.invalidate();
+  cache.read();
+  refresh();
+  kontrol('Başarılı boş sonuç eski listeyi temizler', cache.read().current && !cache.read().value.length);
+  cache.invalidate();
+  cache.read();
+  cache.dispose();
+  refresh();
+  kontrol('Kapanan günün bekleyen çizelge işlemi iptal olur', updates === 3);
+  delete globalThis.requestIdleCallback;
+
+  const lateSong = { ...sarkiA, startTime: hms(23, 59), endTime: hms(24, 6) };
+  const carried = createRolloverRecord(lateSong, true);
+  kontrol('Gece yarısını aşan şarkı kalan süresiyle taşınır', carried.startTime === 0 &&
+    carried.rolloverFrom === lateSong.startTime && carried.audio.duration === hms(0, 6) && carried.endTime == null);
+  kontrol('Bitmiş ses ve reklam gece devrinde taşınmaz',
+    !createRolloverRecord(lateSong, false) && !createRolloverRecord({ ...lateSong, type: 'ad' }, true));
+
+  const midnight = new VirtualPlayerState({ system: {
+    currentTime: 0, userId: 'midnight', mode: 'streaming', activeRecord: carried
+  } });
+  const midnightPlayer = new VirtualPlayer({ state: midnight });
+  midnightPlayer.fastForwardTo(hms(0, 5));
+  kontrol('Yeni gün simülasyonu taşınan şarkıyı bitimine kadar korur',
+    midnight.system.snapshot().activeRecord?.id === carried.id);
+  midnightPlayer.fastForwardTo(hms(0, 6, 1));
+  kontrol('Taşınan şarkı kalan süresi dolunca sona erer', !midnight.system.snapshot().activeRecord);
+}
+
+async function testPartialSchedule() {
+  console.log('\n9) Kısmi program yanıtı');
+  const slot = (id, start_time, end_time) => ({ playlist_id: id, start_time, end_time, playlist: { name: id } });
+  const schedules = [slot('early', 6, 14), slot('middle', 14, 17), slot('late', 17, 23)];
+  let failed = true;
+  const client = { rpc(name, params) { return { async select() {
+    if (name === 'get_playlist_schedules') return { data: schedules };
+    if (failed && params.p_playlist_id === 'middle') throw Object.assign(new Error('Fixture'), { code: 'TEST' });
+    return { data: [{ name: params.p_playlist_id, duration: 1000, url: 'https://x/song.mp3' }] };
+  } }; } };
+  const fetcher = new PlaylistFetcher({ userId: 'partial', startOfDay: 0 });
+  const partial = await fetcher.fetchFromRemote(0, client);
+  kontrol('Ağ hatasında diğer program blokları çalışır ve erken yenileme işaretlenir',
+    partial.retrySoon && partial.data.map((p) => p.id).join(',') === 'early,late');
+  failed = false;
+  const complete = await fetcher.fetchFromRemote(0, client, { ...partial, checkedAt: 1 });
+  kontrol('Bağlantı döndüğünde eksik blok geri gelir', !complete.retrySoon && complete.data.length === 3);
+  failed = true;
+  schedules[1].start_time = 15;
+  const retained = await fetcher.fetchFromRemote(0, client, { ...complete, checkedAt: 1 });
+  kontrol('Kısmi hatada mevcut şarkılar güncellenen programa taşınır',
+    retained.retrySoon && retained.data[1].startTime === 15 && retained.data[1].songs[0].name === 'middle');
+
+  const base = { ...complete.data[1], startTime: 0, endTime: 60000 };
+  const state = new VirtualPlayerState({
+    system: { userId: 'same-id', currentTime: 0, mode: 'streaming' },
+    controllers: { playlist: { playlists: [base] } }
+  });
+  const player = new VirtualPlayer({ state });
+  player.fastForwardTo(500);
+  state.controllers.playlist.state.unsafeDirectModify({
+    playlists: [{ ...base, endTime: 90000, scheduleSignature: 'different tracks' }]
+  });
+  player.fastForwardTo(1000);
+  kontrol('Aynı kimlikli program değişikliği canlı oynatıcıya uygulanır',
+    state.system.snapshot().activePlaylist?.endTime === 90000 &&
+    state.system.snapshot().activePlaylist?.scheduleSignature === 'different tracks');
+}
+
+testPartialSchedule().then(() => {
+  console.log('\n' + gecti + ' gecti, ' + kaldi + ' kaldi');
+  process.exit(kaldi === 0 ? 0 : 1);
+}).catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

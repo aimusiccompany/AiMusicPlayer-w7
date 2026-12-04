@@ -26,6 +26,7 @@ function installMediaSourceRedirect() {
   try {
     const ses = session.defaultSession;
     ses.webRequest.onBeforeRequest({ urls: [SUPABASE_SONGS_PREFIX + '*'] }, (details, callback) => {
+      if (new URL(details.url).searchParams.get('aimusic_source') === 'origin') return callback({});
       const objectName = details.url.slice(SUPABASE_SONGS_PREFIX.length).split('?')[0];
       if (!SONG_OBJECT_PATTERN.test(objectName) || r2MissingObjects.has(objectName) || r2UnavailableUntil > Date.now()) {
         callback({});

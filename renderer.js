@@ -230,6 +230,7 @@
     }
     return nativeFetch(input, options).then(function (response) {
       if (timer) clearTimeout(timer);
+      if (isApi && response && response.status >= 500) reportApiFailure(url);
       if (isApi && response && response.status === 401 && url.indexOf('/auth/v1/') === -1) {
         handleUnauthorized();
       }
@@ -508,7 +509,7 @@
     var center = getCenterList(s);
     updateContentHeader(currentView, s, center.list.length);
     updateEmptyState(center.list.length);
-    var playlistKey = currentView + '|' + searchQuery + '|' + (s.currentTrackIndex >= 0 ? s.currentTrackIndex : -1) + '|' + (s.playlist ? s.playlist.length : 0) + '|' + (s.playlist && s.playlist[0] ? s.playlist[0].id : '');
+    var playlistKey = currentView + '|' + searchQuery + '|' + s.scheduleVersion + '|' + s.currentTrackIndex + '|' + (s.playlist ? s.playlist.length : 0);
     if (playlistKey !== window._lastPlaylistKey) {
       window._lastPlaylistKey = playlistKey;
       var list = center.list;
@@ -536,13 +537,10 @@
     }
     if (!track && streamActive && s.currentTrackIndex >= 0 && s.playlist[s.currentTrackIndex]) track = s.playlist[s.currentTrackIndex];
     // Sıradaki yayın saati (yayın dışındayken gösterilecek)
-    var nextStartLabel = 'Yayın henüz başlamadı';
-    if (s.playlist && s.playlist.length > 0 && s.playlist[0].time) {
-      var t = String(s.playlist[0].time);
-      var parts = t.split(':');
-      if (parts.length >= 2) nextStartLabel = 'Sıradaki yayın ' + parts[0] + ':' + parts[1] + '\'da';
-      else nextStartLabel = 'Sıradaki yayın ' + t;
-    }
+    var nextStartLabel = 'Planlanmış yayın görünmüyor';
+    var deviceTime = getCurrentTimeInMilliseconds();
+    var nextScheduled = (s.playlist || []).find(function (item) { return item.startTimeMs > deviceTime; });
+    if (nextScheduled && nextScheduled.time) nextStartLabel = 'Sıradaki yayın ' + nextScheduled.time.slice(0, 5) + "'da";
     const contentBadge = document.getElementById('content-badge');
     var mediaLabel = !streamActive ? 'Yayın yok' : s.mutedByPause ? 'Duraklatıldı'
       : mediaStatus === 'playing' ? (s.volume === 0 ? 'Ses kapalı' : 'Çalınıyor')
@@ -613,11 +611,9 @@
     updatePlaybackProgress();
 
     // Hero: sıradaki kayıt (akış listesinden, yoksa VP'nin upcomingSchedule'ından)
-    var nextRecord = null;
-    if (s.playlist && s.currentTrackIndex >= 0 && s.playlist[s.currentTrackIndex + 1]) {
+    var nextRecord = nextScheduled;
+    if (streamActive && s.playlist && s.currentTrackIndex >= 0 && s.playlist[s.currentTrackIndex + 1]) {
       nextRecord = s.playlist[s.currentTrackIndex + 1];
-    } else if (s.upcomingSchedule && s.upcomingSchedule.length) {
-      nextRecord = s.upcomingSchedule[0];
     }
     var npNext = document.getElementById('np-next');
     var npNextTitle = document.getElementById('np-next-title');
@@ -640,7 +636,7 @@
     if (volSlider) volSlider.value = s.mutedByPause ? s.savedVolumeBeforeMute : s.volume;
 
     // Sağ panel reklam listesi (eski format) - sadece değiştiyse çiz
-    var adsKey = (s.ads && s.ads.length) ? s.ads.length + '-' + (s.ads[0] && s.ads[0].num) + '-' + (s.ads[s.ads.length - 1] && s.ads[s.ads.length - 1].num) : '0';
+    var adsKey = s.scheduleVersion + '|' + (s.ads ? s.ads.length : 0);
     if (adsKey !== window._lastAdsKey) {
       window._lastAdsKey = adsKey;
       renderAds(s.ads);
@@ -1299,7 +1295,11 @@
   var playbackRecord = null;
   var recoveryTimer = null;
   var recoveryAttempts = 0;
-  var recoveryDelays = [500, 1500, 4000];
+  var originSongPattern = /^https:\/\/api\.aimusic\.com\.tr\/storage\/v1\/object\/public\/songs\/[a-f0-9]{40}\.(mp3|m4a|wav|ogg)(?:\?.*)?$/i;
+
+  function recoveryDelay() {
+    return Math.min(30000, 1000 * Math.pow(2, Math.min(recoveryAttempts, 5)));
+  }
 
   function updatePlaybackProgress() {
     var current = appAudio && appAudio.src ? Math.floor(appAudio.currentTime) : 0;
@@ -1341,8 +1341,7 @@
     if (!playbackRecord || recoveryTimer !== null) return;
     var record = playbackRecord;
     var elapsed = getCurrentTimeInMilliseconds() - record.startTimeMs;
-    if (recoveryAttempts >= recoveryDelays.length ||
-        (record.durationMs > 0 && elapsed + delay >= record.durationMs)) {
+    if (!(record.durationMs > 0) || elapsed + delay >= record.durationMs) {
       setMediaStatus('error');
       return;
     }
@@ -1356,9 +1355,11 @@
 
   function watchMediaProgress() {
     if (!playbackRecord || recoveryTimer !== null) return;
+    var position = appAudio.currentTime;
     recoveryTimer = setTimeout(function () {
       recoveryTimer = null;
-      recoverMedia(recoveryDelays[recoveryAttempts] || 0);
+      if (mediaStatus === 'playing' && appAudio.currentTime > position) watchMediaProgress();
+      else recoverMedia(recoveryDelay());
     }, 8000);
   }
 
@@ -1378,10 +1379,23 @@
       return;
     }
 
-    window._trackDurationSec = duration > 0 ? duration / 1000 : null;
+    var carryOffset = record.rolloverFrom == null ? 0 : (86400000 - record.rolloverFrom) / 1000;
+    window._trackDurationSec = duration > 0 ? duration / 1000 + carryOffset : null;
+    var keepPlaying = carryOffset > 0 && playbackRecord && playbackRecord.url === record.url &&
+      !appAudio.paused && !appAudio.ended && mediaStatus === 'playing';
     playbackRecord = record;
-    var offset = elapsed > 2500 ? elapsed / 1000 : 0;
-    appAudio.src = record.url;
+    if (keepPlaying) {
+      watchMediaProgress();
+      return;
+    }
+    var offset = carryOffset + (elapsed > 2500 || carryOffset > 0 ? Math.max(0, elapsed) / 1000 : 0);
+    var source = record.url;
+    if (recoveryAttempts && record.type === 'song' && originSongPattern.test(source)) {
+      var fallback = new URL(source);
+      fallback.searchParams.set('aimusic_source', 'origin');
+      source = fallback.href;
+    }
+    appAudio.src = source;
     var state = window.playerState;
     appAudio.volume = state.mutedByPause ? 0 : state.volume / 100;
     appAudio.currentTime = offset;
@@ -1392,7 +1406,7 @@
       console.warn('Ses başlatılamadı:', error);
       clearMediaRecovery();
       if (error.name === 'NotAllowedError') setMediaStatus('error');
-      else recoverMedia(recoveryDelays[recoveryAttempts] || 0);
+      else recoverMedia(recoveryDelay());
     });
     watchMediaProgress();
   }
@@ -1410,6 +1424,7 @@
     appAudio.addEventListener('playing', function () {
       clearMediaRecovery();
       setMediaStatus('playing');
+      watchMediaProgress();
     });
     appAudio.addEventListener('waiting', function () {
       setMediaStatus('loading');
@@ -1418,7 +1433,7 @@
     appAudio.addEventListener('error', function () {
       console.warn('Ses dosyası yüklenemedi:', appAudio.error && appAudio.error.code);
       clearMediaRecovery();
-      recoverMedia(recoveryDelays[recoveryAttempts] || 0);
+      recoverMedia(recoveryDelay());
     });
     appAudio.addEventListener('timeupdate', updatePlaybackProgress);
     appAudio.addEventListener('ended', function () {
@@ -1426,6 +1441,13 @@
       playbackRecord = null;
       setMediaStatus('idle');
       if (window.requestVPSync) window.requestVPSync();
+    });
+    window.addEventListener('online', function () {
+      if (window.requestVPRefresh) window.requestVPRefresh();
+      if (!playbackRecord || mediaStatus === 'playing') return;
+      clearMediaRecovery();
+      recoveryAttempts = 0;
+      recoverMedia(0);
     });
   }
 

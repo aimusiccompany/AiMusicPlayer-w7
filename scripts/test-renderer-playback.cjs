@@ -27,6 +27,7 @@ async function test() {
     window,
     document: { getElementById(id) { return id === 'app-audio' ? audio : id === 'progress-current' ? progress : null; } },
     Date: class extends Date { constructor() { super(2024, 0, 1, 0, 0, 0, time); } },
+    URL,
     setTimeout(fn, delay) { timers.set(++nextTimer, { fn, delay }); return nextTimer; },
     clearTimeout(id) { timers.delete(id); },
     console: { warn() {} },
@@ -61,9 +62,9 @@ async function test() {
   audio.dispatchEvent(new Event('error'));
   assert.equal(context.mediaStatus, 'loading');
   const retry = timers.get(context.recoveryTimer);
-  assert.equal(retry.delay, 500);
+  assert.equal(retry.delay, 1000);
   timers.delete(context.recoveryTimer);
-  time += 500;
+  time += 1000;
   retry.fn();
   assert.equal(calls, 3);
   audio.dispatchEvent(new Event('waiting'));
@@ -78,6 +79,25 @@ async function test() {
   assert.equal(calls, 4);
   assert.equal(audio.src, '');
   assert.equal(context.mediaStatus, 'idle');
+  time = 30000;
+  const song = { url: 'https://api.aimusic.com.tr/storage/v1/object/public/songs/' + 'a'.repeat(40) + '.mp3', type: 'song', startTimeMs: time, durationMs: 60000 };
+  select(song);
+  audio.dispatchEvent(new Event('playing'));
+  audio.currentTime = 5;
+  const carried = { ...song, startTimeMs: 0, durationMs: 55000, rolloverFrom: 86400000 - 5000 };
+  time = 0;
+  select(carried);
+  assert.equal(calls, 5);
+  assert.equal(audio.currentTime, 5);
+  audio.dispatchEvent(new Event('error'));
+  window.dispatchEvent(new Event('online'));
+  const onlineRetry = timers.get(context.recoveryTimer);
+  assert.equal(onlineRetry.delay, 0);
+  timers.delete(context.recoveryTimer);
+  onlineRetry.fn();
+  assert.equal(new URL(audio.src).searchParams.get('aimusic_source'), 'origin');
+  assert.equal(calls, 6);
+  assert.equal(audio.currentTime, 5);
   console.log('Renderer: immediate transition, real media state, repeat, errors, expiry and one update per second passed');
 }
 

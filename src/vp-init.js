@@ -85,38 +85,7 @@ function snapshotToPlayerState(system, playback, playlist, ad, specialAd, stockA
 
   // Referans: ana liste VP'nin ürettiği upcomingSchedule (history) ile aynı; her kayıt gerçek startTime/endTime ve coverUrl taşır
   // Yayın bitmişse geçmiş listeyi gösterme; 24:00:00 placeholder kayıtlarını listeden çıkar
-  // Boş schedule (API hatası vb.) gelirse önceki listeyi koru – yanlışlıkla silinmesin
-  let recordsToMap = broadcastEnded ? [] : ((upcomingSchedule || []).filter((r) => {
-    const start = r.startTime != null ? r.startTime : 0
-    return start < DAY
-  }))
-  let fallbackFromPrevPlaylist = false
-  if (recordsToMap.length === 0 && !broadcastEnded && typeof window !== 'undefined' && window.playerState && window.playerState.playlist && window.playerState.playlist.length > 0) {
-    recordsToMap = window.playerState.playlist.map((item) => ({
-      startTime: item.startTimeMs,
-      endTime: item.endTimeMs,
-      name: item.title,
-      type: item.recordType === 'song' ? 'song' : (item.recordType === 'ad' ? 'ad' : (item.recordType === 'specialAd' ? 'specialAd' : 'stockAd')),
-      id: item.recordType === 'song' ? item.id : 'rec-' + item.recordType + '-' + (item.id || '') + '-' + (item.startTimeMs || 0),
-      album: item.artworkUrl ? { coverUrl: item.artworkUrl, name: item.artist } : null,
-      audio: item.audio || null,
-      coverUrl: item.artworkUrl || null
-    }))
-    fallbackFromPrevPlaylist = true
-  }
-  // upcomingSchedule boş gelip önceki playlist'ten liste doldurduysak, şu anki slotu da bu listeden bul (API hatası vb.)
-  if (fallbackFromPrevPlaylist && rec === null && recordsToMap.length > 0) {
-    for (let i = 0; i < recordsToMap.length; i++) {
-      const r = recordsToMap[i]
-      const startMs = r.startTime != null ? r.startTime : 0
-      const endMs = r.endTime != null ? r.endTime : (startMs + (r.audio && r.audio.duration ? r.audio.duration : 0))
-      if (devMs >= startMs && devMs < endMs) {
-        rec = r
-        deviceTimeRecordIndex = i
-        break
-      }
-    }
-  }
+  const recordsToMap = broadcastEnded ? [] : upcomingSchedule.filter((record) => (record.startTime ?? 0) < DAY)
   // VP o günün tüm akışını ve anlık parçayı veriyor; doğrudan recordsToMap kullanıyoruz, ek merge yok
   const mergedPlaylist = recordsToMap.map((record) => {
     const startMs = record.startTime != null ? record.startTime : 0
@@ -253,109 +222,43 @@ function getUpcomingSchedule(player) {
     const tempPlayer = new VirtualPlayer({ state })
     tempPlayer.fastForwardTo(DAY)
     return tempPlayer.state.controllers.playback.state.snapshot().history || []
-  } catch (_) {
-    return []
+  } catch (error) {
+    console.warn('[VP] Yayın çizelgesi hesaplanamadı:', error)
+    return null
   }
 }
 
-/** Playlist/reklam programları değişmediğinde önbellek kullan – fastForwardTo(DAY) ana thread'i bloke ediyor */
-let _scheduleCacheKey = null
-let _scheduleCache = null
-let _scheduleCacheTime = 0
-let _scheduleRefreshScheduled = false
-let _scheduleCachePrefetch = null // İlk açılışta çalma listesini hızlandırmak için erken doldurulur
-const CACHE_TTL_MS = 5 * 60 * 1000 // 5 dk – UI donmasını azaltmak için
+// Each player owns its forecast. Cancelled callbacks cannot update the next day's player.
+function createScheduleCache(compute, onUpdate) {
+  let value = []
+  let revision = 0
+  let computedRevision = -1
+  let valid = false
+  let scheduled = false
+  let disposed = false
 
-/**
- * KALDIRILDI: onceden yeni liste "su an"dan basladigi icin, gunun onceki
- * parcalarini eski cache'ten alip basa ekliyordu. Artik getUpcomingSchedule
- * history'yi temizlemedigi icin gunun tamami zaten geliyor; bu birlestirme
- * gereksiz ve gun devrinde dunun kayitlarini bugune tasima riski tasiyor.
- * Cagri yerlerinde dogrudan `fresh` kullaniliyor.
- */
-
-function getUpcomingScheduleCached(player) {
-  const now = Date.now()
-  const sys = player.state.system.snapshot()
-  const playlist = player.state.controllers.playlist?.state?.snapshot()
-  const ad = player.state.controllers.ad?.state?.snapshot()
-  const specialAd = player.state.controllers.specialAd?.state?.snapshot()
-  const stockAd = player.state.controllers.stockAd?.state?.snapshot()
-  const pl = sys.activePlaylist || playlist?.activePlaylist
-  const key = [
-    pl?.id,
-    (pl?.songs || []).length,
-    (playlist?.playlists || []).length,
-    (playlist?.userPlaylists || []).length,
-    (ad?.schedules || []).length,
-    (specialAd?.schedules || []).length,
-    (stockAd?.schedules || []).length
-  ].join('|')
-  const cacheValid = key === _scheduleCacheKey && Array.isArray(_scheduleCache)
-  const cacheExpired = _scheduleCacheTime && now - _scheduleCacheTime > CACHE_TTL_MS
-  if (cacheValid && !cacheExpired) return _scheduleCache
-
-  // Ekranda gösterilecek bir liste zaten varsa, 24 saatlik simülasyonu ASLA ana
-  // iş parçacığında çalıştırma. Bu hem TTL dolduğunda hem de programın gerçekten
-  // değiştiği durumda geçerli: mevcut liste gösterilmeye devam eder, yeni liste
-  // boşta hesaplanır ve hazır olunca requestVPSync ile devreye girer.
-  // (Önceden program değişiminde senkron hesaplanıyor ve arayüz donuyordu.)
-  // DİKKAT: burada `length > 0` aranmamalı. Bir kez hesaplandıysa (sonuç boş bile
-  // olsa) artık ana iş parçacığında tekrar hesaplamıyoruz. Önceden boş sonuç
-  // önbelleğe yazılmadığı için, o gün programı olmayan bir işletmede syncState'in
-  // her saniyelik turunda yeniden 24 saatlik simülasyon çalışıyor ve arayüz
-  // sürekli donuyordu.
-  const hasCache = Array.isArray(_scheduleCache)
-  if (hasCache) {
-    if (!_scheduleRefreshScheduled) {
-      _scheduleRefreshScheduled = true
-      // Anahtarı yalnızca yenileme planlarken yaz. Zaten bir yenileme sürüyorsa
-      // anahtar eski kalır; böylece o yenileme bitince değişiklik tekrar yakalanır.
-      _scheduleCacheKey = key
-      const doRefresh = () => {
-        try {
-          const fresh = getUpcomingSchedule(player)
-          if (fresh && fresh.length > 0) {
-            _scheduleCache = fresh
-            if (typeof window !== 'undefined' && window.requestVPSync) window.requestVPSync()
-          }
-        } catch (_) { /* önbelleği koru */ }
-        // Sonuç boş ya da hatalı olsa da zaman damgasını yenile: aksi halde
-        // cacheExpired sürekli true kalır ve her saniye yeni bir 24 saatlik
-        // simülasyon planlanır (boşta da olsa CPU'yu sürekli meşgul eder).
-        _scheduleCacheTime = Date.now()
-        _scheduleRefreshScheduled = false
+  return {
+    invalidate() { revision++ },
+    dispose() { disposed = true },
+    read() {
+      if (!scheduled && !disposed && computedRevision !== revision) {
+        scheduled = true
+        const refresh = () => {
+          scheduled = false
+          if (disposed) return
+          const targetRevision = revision
+          const fresh = compute()
+          computedRevision = targetRevision
+          valid = fresh !== null
+          if (fresh !== null) value = fresh
+          onUpdate()
+        }
+        if (typeof requestIdleCallback === 'function') requestIdleCallback(refresh, { timeout: 1500 })
+        else setTimeout(refresh, 50)
       }
-      if (typeof requestIdleCallback !== 'undefined') {
-        requestIdleCallback(doRefresh, { timeout: 3000 })
-      } else {
-        setTimeout(doRefresh, 50)
-      }
+      return { value, revision: computedRevision, current: valid && computedRevision === revision }
     }
-    return _scheduleCache
   }
-
-  // Buraya yalnızca hayatta bir kez, hiç hesaplanmamışken gelinir.
-  // "Yayın akışınız hazırlanıyor" mesajı bu sırada ekranda duruyor.
-  _scheduleCacheKey = key
-  _scheduleCacheTime = now
-  if (Array.isArray(_scheduleCachePrefetch) && _scheduleCachePrefetch.length > 0) {
-    _scheduleCache = _scheduleCachePrefetch
-    _scheduleCachePrefetch = null
-    return _scheduleCache
-  }
-  let fresh = []
-  try {
-    fresh = getUpcomingSchedule(player)
-  } catch (_) { fresh = [] }
-  // Boş sonucu da önbelleğe yaz; bundan sonrası hep ertelenmiş yoldan gider.
-  _scheduleCache = (fresh && fresh.length > 0) ? fresh : []
-  return _scheduleCache
-}
-// Yenileme sonrası VP boş dönerse önceki listeyi kaybetmemek için _scheduleCache silinmez; sadece key/süre sıfırlanır
-function invalidateScheduleCache() {
-  _scheduleCacheKey = null
-  _scheduleCacheTime = 0
 }
 
 function getDeviceTimeMs() {
@@ -445,22 +348,22 @@ function snapshotListsForCarry(player) {
 // ertesi sabah (örn. 08:00) hiç başlamıyordu.
 let _activeStartOfDay = null
 
-function resetScheduleCacheForNewDay() {
-  _scheduleCacheKey = null
-  _scheduleCache = null
-  _scheduleCacheTime = 0
-  _scheduleCachePrefetch = null
-  _scheduleRefreshScheduled = false
+function createRolloverRecord(record, playing) {
+  if (!playing || record?.type !== 'song' || !record.audio?.url) return null
+  const remaining = record.startTime + record.audio.duration - DAY
+  if (!(remaining > 0)) return null
+  const plain = JSON.parse(JSON.stringify(record))
+  delete plain.endTime
+  return { ...plain, startTime: 0, rolloverFrom: record.startTime,
+    audio: { ...plain.audio, duration: remaining } }
 }
 
-/**
- * Tek bir yayın günü için oynatıcı kurar.
- * dispose() tüm zamanlayıcı ve abonelikleri bırakır; gün devrinde bunlar
- * temizlenmezse her gün bir kat daha birikirdi.
- */
 function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, onDayEnd) {
   const unsubs = []
   const timers = []
+  const forecast = createScheduleCache(() => getUpcomingSchedule(player), syncState)
+  let refreshPromise = null
+  let pendingCarry = carry?.record
 
   // DİKKAT: kütüphanede `userVolume` / `userMuted` diye bir alan YOK (grep ile
   // doğrulandı). Ses tek yerden yönetiliyor: playback.desiredVolume ve ondan
@@ -513,7 +416,7 @@ function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, on
           if (player.state.controllers.ad && carry.lists.ad) player.state.controllers.ad.state.unsafeDirectModify({ schedules: carry.lists.ad })
           if (player.state.controllers.specialAd && carry.lists.specialAd) player.state.controllers.specialAd.state.unsafeDirectModify({ schedules: carry.lists.specialAd })
           if (player.state.controllers.stockAd && carry.lists.stockAd) player.state.controllers.stockAd.state.unsafeDirectModify({ schedules: carry.lists.stockAd })
-          resetScheduleCacheForNewDay()
+          forecast.invalidate()
           syncState()
         } catch (e) {
           console.warn('[VP] yedek akış uygulanamadı:', e)
@@ -523,32 +426,35 @@ function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, on
     ))
   }
 
+  if (pendingCarry) {
+    unsubs.push(player.state.system.subscribe((s) => s.status, (status, sys) => {
+      if (status !== 'idle' || !pendingCarry) return
+      const record = pendingCarry
+      pendingCarry = null
+      const audio = document.getElementById('app-audio')
+      if (!sys.activeRecord && playingRemainingMs() > 0 &&
+          audio && audio.src && window.playerState?.activeRecord?.audio?.url === record.audio.url) {
+        player.state.system.unsafeDirectModify({ activeRecord: record })
+      }
+    }, { notifyInSync: true }))
+  }
   player.startRealtimeSimulation()
-
-  // Çalma listesini hızlandır: ilk syncState gelmeden schedule'ı arka planda hesapla
-  const doPrefetch = () => {
-    // syncState araya girip listeyi zaten hesapladıysa tekrar hesaplama:
-    // her hesaplama 24 saatlik senkron simülasyon, yani ikinci bir donma demek.
-    if (Array.isArray(_scheduleCache) && _scheduleCache.length > 0) return
-    if (Array.isArray(_scheduleCachePrefetch) && _scheduleCachePrefetch.length > 0) return
-    try {
-      const fresh = getUpcomingSchedule(player)
-      if (fresh && fresh.length > 0) _scheduleCachePrefetch = fresh
-    } catch (_) {}
-  }
-  if (typeof requestIdleCallback !== 'undefined') {
-    requestIdleCallback(doPrefetch, { timeout: 200 })
-  } else {
-    timers.push(setTimeout(doPrefetch, 50))
-  }
 
   if (typeof window !== 'undefined') {
     window.virtualPlayer = player
     window.state = player.state
     window.requestVPSync = syncState
     window.requestVPRefresh = function () {
-      invalidateScheduleCache()
-      syncState()
+      if (refreshPromise) return refreshPromise
+      const fetchers = Object.values(player.state.controllers).flatMap((controller) => controller?.fetchers || [])
+      refreshPromise = Promise.allSettled(fetchers.map((fetcher) => fetcher.fetch(true)))
+        .finally(() => {
+          refreshPromise = null
+          if (window.virtualPlayer !== player) return
+          forecast.invalidate()
+          syncState()
+        })
+      return refreshPromise
     }
   }
 
@@ -562,10 +468,12 @@ function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, on
     const ad = player.state.controllers.ad ? player.state.controllers.ad.state.snapshot() : null
     const specialAd = player.state.controllers.specialAd ? player.state.controllers.specialAd.state.snapshot() : null
     const stockAd = player.state.controllers.stockAd ? player.state.controllers.stockAd.state.snapshot() : null
-    const upcomingSchedule = getUpcomingScheduleCached(player)
+    const schedule = forecast.read()
+    const upcomingSchedule = schedule.current ? schedule.value : []
     const deviceTimeMs = getDeviceTimeMs()
 
     let next = snapshotToPlayerState(sys, playback, playlist, ad, specialAd, stockAd, upcomingSchedule, deviceTimeMs)
+    next.scheduleVersion = startOfDay + '|' + schedule.revision
     // Geçişlerde ekran titremesin: yeni veri "kayıt yok" diyor ama parça hâlâ çalıyorsa
     // (kayıtlar arası an, gün devrinde biten parça) gösterilen kaydı/listeyi koru; kütüphane
     // hâlâ yükleniyorken (status 'loading') liste boş gelirse eski listeyi göster.
@@ -579,8 +487,8 @@ function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, on
       const stillPlaying = playingRemainingMs() > 1000
       const loading = sys.status === 'loading'
       const patch = {}
-      if (newSaysOff && hadRecord && stillPlaying) patch.activeRecord = window.playerState.activeRecord
-      if (newListEmpty && hadList && (loading || stillPlaying)) {
+      if (newSaysOff && hadRecord && stillPlaying && (sys.currentTime >= DAY || pendingCarry)) patch.activeRecord = window.playerState.activeRecord
+      if (newListEmpty && hadList && (loading || !schedule.current)) {
         patch.playlist = window.playerState.playlist
         patch.currentTrackIndex = window.playerState.currentTrackIndex
         patch.ads = window.playerState.ads != null ? window.playerState.ads : next.ads
@@ -593,6 +501,7 @@ function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, on
     }
 
     const rec = next.activeRecord
+    if (pendingCarry && !sys.activeRecord && playingRemainingMs() > 0) return
     const hasRecord = rec && rec.audio && rec.audio.url
     const trackKey = hasRecord ? JSON.stringify([rec.type, rec.id, rec.startTime, rec.audio.url]) : null
 
@@ -615,6 +524,7 @@ function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, on
             duration: rec.audio.duration / 1000,
             name: rec.name,
             type: rec.type,
+            rolloverFrom: rec.rolloverFrom,
             artworkUrl,
             currentOffset
           }
@@ -627,21 +537,19 @@ function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, on
 
   // Referans (use-virtual-player): selector değişen değeri döndürmeli; () => true callback'ı tetiklemez (equals aynı kalır).
   unsubs.push(player.state.system.subscribe((s) => s.activeRecord, syncState, { notifyInSync: true }))
-  const playbackSelector = (s) => ({ songPlayState: s.songPlayState, historyLength: (s.history && s.history.length) || 0 })
-  unsubs.push(player.state.controllers.playback.state.subscribe(playbackSelector, syncState, { notifyInSync: true }))
-  if (player.state.controllers.playlist && player.state.controllers.playlist.state) {
-    unsubs.push(player.state.controllers.playlist.state.subscribe((s) => s.activePlaylist, syncState, { notifyInSync: true }))
-    unsubs.push(player.state.controllers.playlist.state.subscribe((s) => (s.playlists && s.playlists.length) || 0, syncState, { notifyInSync: true }))
+  const refreshForecast = () => {
+    forecast.invalidate()
+    syncState()
   }
-  if (player.state.controllers.ad && player.state.controllers.ad.state) {
-    unsubs.push(player.state.controllers.ad.state.subscribe((s) => (s.schedules && s.schedules.length) || 0, syncState, { notifyInSync: true }))
+  const controllers = player.state.controllers
+  for (const key of ['playlists', 'specialPlaylists', 'userPlaylists']) {
+    unsubs.push(controllers.playlist.state.subscribe((s) => s[key], refreshForecast, { notifyInSync: true }))
   }
-  if (player.state.controllers.specialAd && player.state.controllers.specialAd.state) {
-    unsubs.push(player.state.controllers.specialAd.state.subscribe((s) => (s.schedules && s.schedules.length) || 0, syncState, { notifyInSync: true }))
+  for (const key of ['ad', 'specialAd', 'stockAd']) {
+    unsubs.push(controllers[key].state.subscribe((s) => s.schedules, refreshForecast, { notifyInSync: true }))
   }
-  if (player.state.controllers.stockAd && player.state.controllers.stockAd.state) {
-    unsubs.push(player.state.controllers.stockAd.state.subscribe((s) => (s.schedules && s.schedules.length) || 0, syncState, { notifyInSync: true }))
-  }
+  unsubs.push(player.state.system.subscribe((s) => s.activePlaylist, refreshForecast, { notifyInSync: true }))
+  unsubs.push(player.state.system.subscribe((s) => s.volume, syncState, { notifyInSync: true }))
 
   // Gün sonu tetikleyicisi HER gün için kurulmalı; yalnızca ilk oynatıcıya
   // bağlanırsa devirden sonraki günlerde çalışmaz.
@@ -661,6 +569,7 @@ function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, on
   }
 
   const dispose = () => {
+    forecast.dispose()
     timers.forEach((t) => { try { clearTimeout(t); clearInterval(t) } catch (_) {} })
     timers.length = 0
     unsubs.forEach((fn) => { try { typeof fn === 'function' && fn() } catch (_) {} })
@@ -674,16 +583,6 @@ function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, on
     timers.push(setTimeout(syncState, 500))
     timers.push(setTimeout(syncState, 1500))
     timers.push(setInterval(syncState, 1000))
-    timers.push(setInterval(function () {
-      // DİKKAT: burada _scheduleCacheTime = 0 yazılıyordu. 0 falsy olduğu için
-      // getUpcomingScheduleCached'deki `cacheExpired` kontrolü false kalıyor,
-      // ertelenmiş yenileme yolu atlanıyor ve fastForwardTo(DAY) — yani 24
-      // saatlik simülasyon — ana iş parçacığında senkron çalışıyordu. Sonuç:
-      // her 5 dakikada bir arayüz (saat dahil) donuyordu.
-      // 1 yazınca cache "çok eski" sayılır ve yenileme requestIdleCallback'e alınır.
-      _scheduleCacheTime = 1
-      syncState()
-    }, 5 * 60 * 1000))
     return player
   })
 
@@ -726,7 +625,6 @@ async function initVirtualPlayer(userId) {
       current = null
     }
     // Yeni günün akışı sıfırdan hesaplansın; dünün listesi taşınmasın.
-    resetScheduleCacheForNewDay()
     _activeStartOfDay = startOfDay
     current = buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, maybeRollOver)
     return current.ready
@@ -739,15 +637,9 @@ async function initVirtualPlayer(userId) {
   function maybeRollOver() {
     if (rolling) return
     const today = getLocalStartOfDay()
-    if (_activeStartOfDay != null && today === _activeStartOfDay) return
-
-    // 00:00'dan önce başlamış parça yarıda kesilmesin: devri parça bitene kadar
-    // ertele. Bu sürede eski oynatıcı gün sonunda durmuş durumda, ses çalmaya
-    // devam ediyor. Üst sınır, bozuk süre bilgisinde sonsuz ertelemeyi önler.
-    const remaining = playingRemainingMs()
-    if (remaining > 1000) {
-      rolling = true
-      setTimeout(() => { rolling = false; maybeRollOver() }, Math.min(remaining + 500, 15 * 60 * 1000))
+    if (_activeStartOfDay != null && today === _activeStartOfDay) {
+      const untilMidnight = DAY - getDeviceTimeMs()
+      if (untilMidnight <= 2000) setTimeout(maybeRollOver, untilMidnight + 50)
       return
     }
 
@@ -758,7 +650,12 @@ async function initVirtualPlayer(userId) {
       const pb = current && current.player.state.controllers.playback.state.snapshot()
       // desiredVolume asıl kaynak; yoksa system.volume.
       const v = (pb && pb.desiredVolume != null) ? pb.desiredVolume : (sys ? sys.volume : null)
-      carry = { volume: v != null ? v : null, lists: current ? snapshotListsForCarry(current.player) : null }
+      const lastRecord = typeof window === 'undefined' ? null : window.playerState?.activeRecord
+      carry = {
+        volume: v != null ? v : null,
+        lists: current ? snapshotListsForCarry(current.player) : null,
+        record: createRolloverRecord(lastRecord, playingRemainingMs() > 0)
+      }
     } catch (_) {}
     startDay(today, carry)
       .catch((e) => console.warn('[VP] gün devri:', e))
@@ -783,4 +680,4 @@ if (typeof window !== 'undefined') {
   window.initVirtualPlayer = initVirtualPlayer
 }
 // snapshotToPlayerState test edilebilsin diye disa aciliyor (IIFE derlemesinde davranisi degistirmez)
-export { initVirtualPlayer, snapshotToPlayerState }
+export { initVirtualPlayer, snapshotToPlayerState, createScheduleCache, createRolloverRecord }
