@@ -49,3 +49,10 @@ patch('fetchers/fetcher.js', [
   ['const { error, data } = await this.fetchFromRemote', 'const { error, data, retrySoon } = await this.fetchFromRemote'],
   ['checkedAt: currentTime,\n                    data', 'checkedAt: currentTime,\n                    retrySoon,\n                    data']
 ]);
+
+// Validate persisted programme and ad data before computing the first record.
+// Fetchers still publish their cached values when the network is unavailable.
+patch('virtual-player.js', [
+  ['await Promise.all(allFetchers.map((fetcher) => fetcher.fetch()));',
+    'await Promise.all(allFetchers.map((fetcher) => fetcher.fetch(true)));']
+]);

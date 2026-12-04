@@ -210,20 +210,28 @@ function createTray() {
 // çalan müzik kesilmemeli: o an bir parça çalmıyorsa (yayın dışı saatler)
 // sessizce kurup uygulamayı yeniden açıyoruz.
 let idleInstallTimer = null;
+const IDLE_UPDATE_CHECK_MS = 10000;
+const IDLE_UPDATE_CONFIRM_MS = 30000;
+const IDLE_UPDATE_LOOKAHEAD_MS = 120000;
+
+function hasQuietUpdateWindow(lookaheadMs) {
+  if (document.readyState === 'loading') return false;
+  const audio = document.getElementById('app-audio');
+  if (!audio) return location.pathname === '/login.html';
+  const state = window.playerState;
+  if (!state?.scheduleReady || state.activeRecord || audio.getAttribute('src')) return false;
+
+  const now = new Date();
+  const time = ((now.getHours() * 60 + now.getMinutes()) * 60 + now.getSeconds()) * 1000 + now.getMilliseconds();
+  // The next day's schedule is not available here.
+  if (time + lookaheadMs >= 86400000) return false;
+  return !state.playlist.some((record) => record.startTimeMs >= time && record.startTimeMs <= time + lookaheadMs);
+}
 
 async function isBroadcastIdle() {
-  if (!mainWindow || mainWindow.isDestroyed()) return true;
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoadingMainFrame()) return false;
   try {
-    return await mainWindow.webContents.executeJavaScript(`(function () {
-      try {
-        var a = document.getElementById('app-audio');
-        if (!a || !a.src) return true;            // yayın dışı: kaynak yok
-        if (a.paused || a.ended) return true;
-        var dur = (window._trackDurationSec != null) ? window._trackDurationSec : a.duration;
-        if (!dur || isNaN(dur)) return true;
-        return (dur - a.currentTime) <= 1;        // parça bitmek üzere
-      } catch (e) { return false; }
-    })()`, true);
+    return await mainWindow.webContents.executeJavaScript(`(${hasQuietUpdateWindow})(${IDLE_UPDATE_LOOKAHEAD_MS})`);
   } catch (_) {
     // Sayfa hazır değilse kurma; bir sonraki turda tekrar bakılır.
     return false;
@@ -268,15 +276,27 @@ function installDownloadedUpdate(autoUpdater, reason) {
 
 function startIdleInstallWatch(autoUpdater) {
   if (idleInstallTimer) return;
-  const tick = () => {
-    isBroadcastIdle().then((idle) => {
-      if (!idle) return;
+  let quietSince = null;
+  let checking = false;
+  const tick = async () => {
+    if (checking || installInProgress) return;
+    checking = true;
+    try {
+      if (!await isBroadcastIdle()) {
+        quietSince = null;
+        return;
+      }
+      const now = Date.now();
+      if (quietSince === null) quietSince = now;
+      if (now - quietSince < IDLE_UPDATE_CONFIRM_MS) return;
       clearInterval(idleInstallTimer);
       idleInstallTimer = null;
       installDownloadedUpdate(autoUpdater, 'yayın durdu');
-    }).catch(function () {});
+    } finally {
+      checking = false;
+    }
   };
-  idleInstallTimer = setInterval(tick, 60 * 1000);
+  idleInstallTimer = setInterval(tick, IDLE_UPDATE_CHECK_MS);
   tick();
 }
 

@@ -10,7 +10,7 @@
 import { VirtualPlayerState } from '../node_modules/@ai-music-corp/virtual-player/dist/virtual-player-state.js';
 import { VirtualPlayer } from '../node_modules/@ai-music-corp/virtual-player/dist/virtual-player.js';
 import { PlaylistFetcher } from '../node_modules/@ai-music-corp/virtual-player/dist/fetchers/playlist-fetcher.js';
-import { snapshotToPlayerState, createScheduleCache, createRolloverRecord } from '../src/vp-init.js';
+import { snapshotToPlayerState, createScheduleCache, createRolloverRecord, reconcileDay } from '../src/vp-init.js';
 
 let gecti = 0;
 let kaldi = 0;
@@ -277,7 +277,49 @@ async function testPartialSchedule() {
     state.system.snapshot().activePlaylist?.scheduleSignature === 'different tracks');
 }
 
+function testLateProgrammeRecovery() {
+  console.log('\n10) Geç gelen program için panel ve cihaz eşleşmesi');
+  const songs = ['One', 'Two', 'Three'].map((name, index) => ({
+    id: name, name, audio: { name, url: 'https://x/' + name, duration: (181 + index * 33) * 1000 }
+  }));
+  const playlist = { id: 'afternoon', name: 'Afternoon', type: 'standard',
+    startTime: hms(14, 0), endTime: hms(17, 0), songs };
+  const ads = ['A', 'B'].map((id, index) => ({
+    id, name: id, method: 'interleaved', startTime: hms(14, 0), endTime: hms(17, 0), interval: 60000,
+    ad: { id, name: id, audios: [{ name: id, url: 'https://x/ad-' + id, duration: (25 + index * 6) * 1000 }] }
+  }));
+  function makePlayer(playlists) {
+    const state = new VirtualPlayerState({
+      system: { userId: 'goksu-fixture', currentTime: 0, mode: 'streaming' },
+      controllers: { playlist: { playlists }, ad: { schedules: ads } }
+    });
+    return new VirtualPlayer({ state });
+  }
+  const panel = makePlayer([playlist]);
+  const device = makePlayer([]);
+  const time = hms(15, 18, 41);
+  panel.fastForwardTo(time);
+  device.fastForwardTo(hms(14, 41));
+  device.state.controllers.playlist.state.unsafeDirectModify({ playlists: [playlist] });
+  device.fastForwardTo(time);
+  const active = (player) => {
+    const record = player.state.system.snapshot().activeRecord;
+    return record && [record.type, record.id, record.startTime].join('|');
+  };
+  kontrol('Eski davranışta geç gelen blok panelden farklı kayıt üretir', active(device) !== active(panel));
+  reconcileDay(device.state);
+  kontrol('Yeniden hesaplama panelle aynı kayıt ve başlangıç saatini seçer',
+    active(device) != null && active(device) === active(panel));
+  panel.fastForwardTo(hms(15, 35));
+  device.fastForwardTo(hms(15, 35));
+  const history = (player) => player.state.controllers.playback.state.snapshot().history
+    .map(({ type, id, startTime, endTime }) => [type, id, startTime, endTime]);
+  kontrol('Sonraki şarkılar ve reklamlar aynı sırada ve saatlerde devam eder',
+    JSON.stringify(history(panel)) === JSON.stringify(history(device)));
+}
+
 testPartialSchedule().then(() => {
+  testLateProgrammeRecovery();
   console.log('\n' + gecti + ' gecti, ' + kaldi + ' kaldi');
   process.exit(kaldi === 0 ? 0 : 1);
 }).catch((error) => {

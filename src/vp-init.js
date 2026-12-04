@@ -228,6 +228,60 @@ function getUpcomingSchedule(player) {
   }
 }
 
+// A late programme refresh must reconstruct the song cursor and ad statistics,
+// which depend on all earlier slots, not just the current clock time.
+function replayDay(state, carry, time) {
+  const { system, controllers } = state.toJSON()
+  const { playlist, ad, specialAd, stockAd, prayerTime, playback } = controllers
+  const replay = new VirtualPlayerState({
+    system: {
+      ...system, currentTime: 0, deltaTime: 0, activePlaylist: undefined,
+      activeRecord: carry || undefined, activeOverrides: {}
+    },
+    controllers: {
+      playlist, prayerTime,
+      ad: { schedules: ad.schedules, maxInterventionsBetweenSongs: ad.maxInterventionsBetweenSongs },
+      specialAd: { schedules: specialAd.schedules, maxInterventionsBetweenSongs: specialAd.maxInterventionsBetweenSongs },
+      stockAd: { schedules: stockAd.schedules, maxInterventionsBetweenSongs: stockAd.maxInterventionsBetweenSongs },
+      playback: { songPlayState: playback.songPlayState, desiredVolume: playback.desiredVolume }
+    }
+  })
+  const player = new VirtualPlayer({
+    state: replay, startOfDay: system.startOfDay, maxDeltaTime: system.maxDeltaTime,
+    deterministic: system.deterministic
+  })
+  if (time > 0) player.fastForwardTo(time)
+  return player
+}
+
+function programmeSignature(state) {
+  const { playlist, ad, specialAd, stockAd, prayerTime } = state.controllers
+  const { playlists, specialPlaylists, userPlaylists } = playlist.state.snapshot()
+  return JSON.stringify([
+    playlists, specialPlaylists, userPlaylists,
+    ad.state.snapshot().schedules, specialAd.state.snapshot().schedules,
+    stockAd.state.snapshot().schedules, prayerTime.state.snapshot().times,
+    state.system.snapshot().userInfo
+  ])
+}
+
+function reconcileDay(state, carry) {
+  const time = state.system.snapshot().currentTime
+  if (!(time > 0 && time < DAY)) return false
+  const replay = replayDay(state, carry, time).state
+  const { activePlaylist, activeRecord, activeOverrides, volume } = replay.system.snapshot()
+  // System subscribers may reset the song cursor and close the previous history
+  // record. Restore the reconstructed controller values after those subscribers.
+  state.system.unsafeDirectModify((live) => {
+    Object.assign(live, structuredClone({ activePlaylist, activeRecord, activeOverrides, volume }))
+  })
+  for (const name of ['ad', 'specialAd', 'stockAd', 'playback']) {
+    const data = structuredClone(replay.controllers[name].state.snapshot())
+    state.controllers[name].state.unsafeDirectModify((live) => Object.assign(live, data))
+  }
+  return true
+}
+
 // Each player owns its forecast. Cancelled callbacks cannot update the next day's player.
 function createScheduleCache(compute, onUpdate) {
   let value = []
@@ -361,7 +415,27 @@ function createRolloverRecord(record, playing) {
 function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, onDayEnd) {
   const unsubs = []
   const timers = []
-  const forecast = createScheduleCache(() => getUpcomingSchedule(player), syncState)
+  let replayedCarry = null
+  let started = false
+  let disposed = false
+  let syncingReplay = false
+  let appliedProgram = null
+  const forecast = createScheduleCache(() => {
+    try {
+      const latestProgram = programmeSignature(player.state)
+      if (started && appliedProgram !== latestProgram) {
+        syncingReplay = true
+        reconcileDay(player.state, replayedCarry)
+        appliedProgram = latestProgram
+      }
+    } catch (error) {
+      console.warn('[VP] Günün yayın sırası eşitlenemedi:', error)
+      return null
+    } finally {
+      syncingReplay = false
+    }
+    return getUpcomingSchedule(player)
+  }, syncState)
   let refreshPromise = null
   let pendingCarry = carry?.record
 
@@ -434,12 +508,11 @@ function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, on
       const audio = document.getElementById('app-audio')
       if (!sys.activeRecord && playingRemainingMs() > 0 &&
           audio && audio.src && window.playerState?.activeRecord?.audio?.url === record.audio.url) {
+        replayedCarry = record
         player.state.system.unsafeDirectModify({ activeRecord: record })
       }
     }, { notifyInSync: true }))
   }
-  player.startRealtimeSimulation()
-
   if (typeof window !== 'undefined') {
     window.virtualPlayer = player
     window.state = player.state
@@ -462,6 +535,7 @@ function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, on
   let lastActiveRecordKey = null
 
   function syncState() {
+    if (disposed || syncingReplay || !started) return
     const sys = player.state.system.snapshot()
     const playback = player.state.controllers.playback.state.snapshot()
     const playlist = player.state.controllers.playlist ? player.state.controllers.playlist.state.snapshot() : null
@@ -474,6 +548,7 @@ function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, on
 
     let next = snapshotToPlayerState(sys, playback, playlist, ad, specialAd, stockAd, upcomingSchedule, deviceTimeMs)
     next.scheduleVersion = startOfDay + '|' + schedule.revision
+    next.scheduleReady = schedule.current && sys.status === 'idle'
     // Geçişlerde ekran titremesin: yeni veri "kayıt yok" diyor ama parça hâlâ çalıyorsa
     // (kayıtlar arası an, gün devrinde biten parça) gösterilen kaydı/listeyi koru; kütüphane
     // hâlâ yükleniyorken (status 'loading') liste boş gelirse eski listeyi göster.
@@ -548,7 +623,9 @@ function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, on
   for (const key of ['ad', 'specialAd', 'stockAd']) {
     unsubs.push(controllers[key].state.subscribe((s) => s.schedules, refreshForecast, { notifyInSync: true }))
   }
-  unsubs.push(player.state.system.subscribe((s) => s.activePlaylist, refreshForecast, { notifyInSync: true }))
+  unsubs.push(controllers.prayerTime.state.subscribe((s) => s.times, refreshForecast, { notifyInSync: true }))
+  unsubs.push(player.state.system.subscribe((s) => s.userInfo, refreshForecast, { notifyInSync: true }))
+  unsubs.push(player.state.system.subscribe((s) => s.activePlaylist, syncState, { notifyInSync: true }))
   unsubs.push(player.state.system.subscribe((s) => s.volume, syncState, { notifyInSync: true }))
 
   // Gün sonu tetikleyicisi HER gün için kurulmalı; yalnızca ilk oynatıcıya
@@ -569,6 +646,7 @@ function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, on
   }
 
   const dispose = () => {
+    disposed = true
     forecast.dispose()
     timers.forEach((t) => { try { clearTimeout(t); clearInterval(t) } catch (_) {} })
     timers.length = 0
@@ -579,6 +657,10 @@ function buildPlayerForDay(userId, client, persistStorage, startOfDay, carry, on
 
   // Referans (React): periyodik fastForwardTo yok; VP startRealtimeSimulation() içinde tek sefer getLocalTime() % DAY'e sarıyor, sonra setTimeout ile senkron kalıyor.
   const ready = player.readyPromise.then(() => {
+    if (disposed) return player
+    appliedProgram = programmeSignature(player.state)
+    player.startRealtimeSimulation()
+    started = true
     syncState()
     timers.push(setTimeout(syncState, 500))
     timers.push(setTimeout(syncState, 1500))
@@ -680,4 +762,4 @@ if (typeof window !== 'undefined') {
   window.initVirtualPlayer = initVirtualPlayer
 }
 // snapshotToPlayerState test edilebilsin diye disa aciliyor (IIFE derlemesinde davranisi degistirmez)
-export { initVirtualPlayer, snapshotToPlayerState, createScheduleCache, createRolloverRecord }
+export { initVirtualPlayer, snapshotToPlayerState, createScheduleCache, createRolloverRecord, reconcileDay }
